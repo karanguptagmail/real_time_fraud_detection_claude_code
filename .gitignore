@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.env
+
+# Docker volumes (never commit local data)
+data/
+
+# Scale test output
+scale-test-results.md
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Flink checkpoints (local only)
+flink-checkpoints/
+
+# Logs
+*.log

@@ -1,0 +1,23 @@
+# Grafana datasource provisioning — ClickHouse
+# This file is loaded automatically when Grafana starts.
+# Do not configure the datasource manually in the UI — it will be overwritten.
+#
+# IMPORTANT: Grafana should only query MergeTree tables (transactions, fraud_decisions).
+# Never point a dashboard panel at the Kafka engine tables (kafka_transactions,
+# kafka_fraud_decisions) — querying them directly consumes and discards messages.
+
+apiVersion: 1
+
+datasources:
+  - name: ClickHouse
+    type: grafana-clickhouse-datasource
+    uid: clickhouse-fraud
+    isDefault: true
+    jsonData:
+      host: clickhouse
+      port: 9000
+      username: default
+      defaultDatabase: fraud_detection
+    secureJsonData:
+      password: ""
+    editable: false

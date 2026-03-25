@@ -1,0 +1,237 @@
+version: '3.8'
+
+# Real-Time Fraud Detection — Phase 1 (Innate Layer)
+# Stack: MongoDB → Debezium → Kafka → Flink → Kafka → ClickHouse → Grafana
+#
+# Start everything: docker compose up -d
+# Stop everything:  docker compose down
+# Wipe all data:    docker compose down -v
+
+services:
+
+  # ─── MongoDB ────────────────────────────────────────────────────────────────
+  # Replica set required for Debezium CDC (oplog access needs replica set mode).
+  # A one-shot init container (mongo-init) runs rs.initiate() after startup.
+  mongodb:
+    image: mongo:7.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongodb_data:/data/db
+    restart: unless-stopped
+    networks:
+      - fraud-net
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  mongo-init:
+    image: mongo:7.0
+    container_name: mongo-init
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - fraud-net
+    command: >
+      mongosh --host mongodb:27017 --eval
+      "rs.initiate({_id:'rs0',members:[{_id:0,host:'mongodb:27017'}]})"
+
+  # ─── Zookeeper ──────────────────────────────────────────────────────────────
+  # Coordination service required by Kafka.
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_logs:/var/lib/zookeeper/log
+    restart: unless-stopped
+    networks:
+      - fraud-net
+    healthcheck:
+      test: echo ruok | nc localhost 2181 | grep imok
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Kafka ──────────────────────────────────────────────────────────────────
+  # Two listeners:
+  #   PLAINTEXT (kafka:9092)       — used by internal containers
+  #   PLAINTEXT_HOST (localhost:29092) — used by tools running on the host machine
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    ports:
+      - "29092:29092"
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    restart: unless-stopped
+    networks:
+      - fraud-net
+    healthcheck:
+      test: kafka-topics --bootstrap-server localhost:9092 --list
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ─── Kafka Connect + Debezium ────────────────────────────────────────────────
+  # Debezium image bundles all CDC connectors including MongoDB.
+  # Register connectors via REST API: http://localhost:8083
+  # Connector config: config/debezium/mongodb-connector.json
+  kafka-connect:
+    image: debezium/connect:2.5
+    container_name: kafka-connect
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: debezium-connect-group
+      CONFIG_STORAGE_TOPIC: debezium_connect_configs
+      OFFSET_STORAGE_TOPIC: debezium_connect_offsets
+      STATUS_STORAGE_TOPIC: debezium_connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    restart: unless-stopped
+    networks:
+      - fraud-net
+    healthcheck:
+      test: curl -sf http://localhost:8083/connectors || exit 1
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ─── Flink JobManager ───────────────────────────────────────────────────────
+  # JobManager coordinates Flink jobs. UI at http://localhost:8081
+  # Submit jars via the UI or REST API.
+  flink-jobmanager:
+    image: flink:1.18-scala_2.12-java11
+    container_name: flink-jobmanager
+    ports:
+      - "8081:8081"
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+        execution.checkpointing.interval: 10000
+        execution.checkpointing.mode: EXACTLY_ONCE
+    restart: unless-stopped
+    networks:
+      - fraud-net
+
+  # ─── Flink TaskManager ──────────────────────────────────────────────────────
+  # TaskManager runs the actual Flink operators. Single worker for Phase 1.
+  flink-taskmanager:
+    image: flink:1.18-scala_2.12-java11
+    container_name: flink-taskmanager
+    depends_on:
+      - flink-jobmanager
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+    restart: unless-stopped
+    networks:
+      - fraud-net
+
+  # ─── ClickHouse ─────────────────────────────────────────────────────────────
+  # OLAP store for all transaction events and fraud decisions.
+  # HTTP interface: http://localhost:8123
+  # Native client:  clickhouse-client --host localhost --port 9000
+  clickhouse:
+    image: clickhouse/clickhouse-server:23.12
+    container_name: clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    restart: unless-stopped
+    networks:
+      - fraud-net
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Grafana ────────────────────────────────────────────────────────────────
+  # Analyst dashboard. UI at http://localhost:3000 (admin / admin)
+  # Datasources and dashboards provisioned from config/grafana/provisioning/
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning
+    restart: unless-stopped
+    networks:
+      - fraud-net
+
+# ─── Volumes ──────────────────────────────────────────────────────────────────
+volumes:
+  mongodb_data:
+  zookeeper_data:
+  zookeeper_logs:
+  kafka_data:
+  clickhouse_data:
+  grafana_data:
+
+# ─── Network ──────────────────────────────────────────────────────────────────
+# All containers resolve each other by service name (e.g. kafka:9092).
+networks:
+  fraud-net:
+    driver: bridge
