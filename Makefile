@@ -29,7 +29,7 @@ up:
 	docker compose up -d
 	@echo ""
 	@echo "Stack starting. Check status with: make status"
-	@echo "Allow ~30s for all services to become healthy."
+	@echo "Allow ~60s for all services to become healthy (Kafka Connect is the slowest)."
 
 down:
 	docker compose down

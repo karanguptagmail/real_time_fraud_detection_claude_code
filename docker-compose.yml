@@ -3,6 +3,9 @@ version: '3.8'
 # Real-Time Fraud Detection — Phase 1 (Innate Layer)
 # Stack: MongoDB → Debezium → Kafka → Flink → Kafka → ClickHouse → Grafana
 #
+# macOS compatible: uses apache/kafka in KRaft mode (no Zookeeper).
+# Tested on macOS 14+ with Docker Desktop (Intel and Apple Silicon).
+#
 # Start everything: docker compose up -d
 # Stop everything:  docker compose down
 # Wipe all data:    docker compose down -v
@@ -10,8 +13,8 @@ version: '3.8'
 services:
 
   # ─── MongoDB ────────────────────────────────────────────────────────────────
-  # Replica set required for Debezium CDC (oplog access needs replica set mode).
-  # A one-shot init container (mongo-init) runs rs.initiate() after startup.
+  # Replica set mode is required for Debezium CDC (oplog access).
+  # mongo-init runs rs.initiate() once after MongoDB is healthy.
   mongodb:
     image: mongo:7.0
     container_name: mongodb
@@ -43,57 +46,42 @@ services:
       mongosh --host mongodb:27017 --eval
       "rs.initiate({_id:'rs0',members:[{_id:0,host:'mongodb:27017'}]})"
 
-  # ─── Zookeeper ──────────────────────────────────────────────────────────────
-  # Coordination service required by Kafka.
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    container_name: zookeeper
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    volumes:
-      - zookeeper_data:/var/lib/zookeeper/data
-      - zookeeper_logs:/var/lib/zookeeper/log
-    restart: unless-stopped
-    networks:
-      - fraud-net
-    healthcheck:
-      test: echo ruok | nc localhost 2181 | grep imok
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # ─── Kafka ──────────────────────────────────────────────────────────────────
+  # ─── Kafka (KRaft mode — no Zookeeper) ──────────────────────────────────────
+  # apache/kafka supports KRaft (Kafka Raft — built-in consensus, no Zookeeper).
+  # This image has native arm64 support — works on Apple Silicon without emulation.
+  #
   # Two listeners:
-  #   PLAINTEXT (kafka:9092)       — used by internal containers
-  #   PLAINTEXT_HOST (localhost:29092) — used by tools running on the host machine
+  #   PLAINTEXT (kafka:9092)       — used by containers inside the Docker network
+  #   PLAINTEXT_HOST (localhost:29092) — used by tools running on your Mac
+  #
+  # CLUSTER_ID must be a stable base64-encoded UUID. Do not change after first run
+  # (Kafka will refuse to start if the stored cluster ID doesn't match).
   kafka:
-    image: confluentinc/cp-kafka:7.5.0
+    image: apache/kafka:3.7.0
     container_name: kafka
     ports:
       - "29092:29092"
-    depends_on:
-      zookeeper:
-        condition: service_healthy
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:29092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG_RETENTION_HOURS: 168
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
     volumes:
       - kafka_data:/var/lib/kafka/data
     restart: unless-stopped
     networks:
       - fraud-net
     healthcheck:
-      test: kafka-topics --bootstrap-server localhost:9092 --list
+      test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
       interval: 15s
       timeout: 10s
       retries: 5
@@ -101,8 +89,9 @@ services:
 
   # ─── Kafka Connect + Debezium ────────────────────────────────────────────────
   # Debezium image bundles all CDC connectors including MongoDB.
-  # Register connectors via REST API: http://localhost:8083
-  # Connector config: config/debezium/mongodb-connector.json
+  # Multi-arch image — works on Apple Silicon natively.
+  # REST API at http://localhost:8083
+  # Register connector: make connector
   kafka-connect:
     image: debezium/connect:2.5
     container_name: kafka-connect
@@ -133,8 +122,9 @@ services:
       start_period: 60s
 
   # ─── Flink JobManager ───────────────────────────────────────────────────────
-  # JobManager coordinates Flink jobs. UI at http://localhost:8081
-  # Submit jars via the UI or REST API.
+  # Coordinates Flink jobs. UI at http://localhost:8081
+  # RocksDB state backend — persists keyed state (velocity counters, rolling averages)
+  # to disk so it survives TaskManager restarts.
   flink-jobmanager:
     image: flink:1.18-scala_2.12-java11
     container_name: flink-jobmanager
@@ -155,7 +145,7 @@ services:
       - fraud-net
 
   # ─── Flink TaskManager ──────────────────────────────────────────────────────
-  # TaskManager runs the actual Flink operators. Single worker for Phase 1.
+  # Executes the Flink operators. Single worker for Phase 1 (parallelism = 1).
   flink-taskmanager:
     image: flink:1.18-scala_2.12-java11
     container_name: flink-taskmanager
@@ -174,9 +164,12 @@ services:
       - fraud-net
 
   # ─── ClickHouse ─────────────────────────────────────────────────────────────
-  # OLAP store for all transaction events and fraud decisions.
+  # OLAP store for transactions and fraud decisions.
   # HTTP interface: http://localhost:8123
-  # Native client:  clickhouse-client --host localhost --port 9000
+  # Native client:  docker exec -it clickhouse clickhouse-client
+  #
+  # Note: ulimits are intentionally omitted — Docker Desktop on macOS ignores
+  # them and they cause startup warnings. ClickHouse defaults are fine for local dev.
   clickhouse:
     image: clickhouse/clickhouse-server:23.12
     container_name: clickhouse
@@ -185,10 +178,6 @@ services:
       - "9000:9000"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
-    ulimits:
-      nofile:
-        soft: 262144
-        hard: 262144
     restart: unless-stopped
     networks:
       - fraud-net
@@ -197,10 +186,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   # ─── Grafana ────────────────────────────────────────────────────────────────
-  # Analyst dashboard. UI at http://localhost:3000 (admin / admin)
-  # Datasources and dashboards provisioned from config/grafana/provisioning/
+  # Analyst dashboard at http://localhost:3000 (admin / admin)
+  # ClickHouse datasource provisioned automatically from config/grafana/
   grafana:
     image: grafana/grafana:10.2.0
     container_name: grafana
@@ -224,14 +214,12 @@ services:
 # ─── Volumes ──────────────────────────────────────────────────────────────────
 volumes:
   mongodb_data:
-  zookeeper_data:
-  zookeeper_logs:
   kafka_data:
   clickhouse_data:
   grafana_data:
 
 # ─── Network ──────────────────────────────────────────────────────────────────
-# All containers resolve each other by service name (e.g. kafka:9092).
+# All containers resolve each other by service name (e.g. kafka:9092, mongodb:27017).
 networks:
   fraud-net:
     driver: bridge

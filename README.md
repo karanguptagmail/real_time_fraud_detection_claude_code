@@ -53,13 +53,17 @@ This stack is real-time at every stage:
 | Service | Container | Port | Purpose |
 |---------|-----------|------|---------|
 | MongoDB | `mongodb` | 27017 | Transaction source of truth |
-| Zookeeper | `zookeeper` | 2181 | Kafka coordination |
-| Kafka | `kafka` | 29092 (host) / 9092 (internal) | Event backbone |
+| Kafka (KRaft) | `kafka` | 29092 (host) / 9092 (internal) | Event backbone — no Zookeeper needed |
 | Kafka Connect + Debezium | `kafka-connect` | 8083 | CDC connector host |
 | Flink JobManager | `flink-jobmanager` | 8081 | Job coordination + UI |
 | Flink TaskManager | `flink-taskmanager` | — | Rule execution |
 | ClickHouse | `clickhouse` | 8123 (HTTP) / 9000 (native) | Audit + analytics store |
 | Grafana | `grafana` | 3000 | Analyst dashboard |
+
+**macOS compatibility notes:**
+- `apache/kafka:3.7.0` in KRaft mode — native arm64 image, works on Apple Silicon without Rosetta emulation. Confluent Kafka images (`cp-kafka`) have known issues on M1/M2 Macs.
+- No Zookeeper — KRaft mode is Kafka's built-in consensus protocol (available since Kafka 2.8, stable since 3.3). One fewer container, simpler startup.
+- ClickHouse `ulimits` removed — Docker Desktop on macOS ignores them and emits warnings. Default limits are fine for local development.
 
 **Internal vs external Kafka address:**
 - From inside Docker (Flink, Debezium, ClickHouse): `kafka:9092`
